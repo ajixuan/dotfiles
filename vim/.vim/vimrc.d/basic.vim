@@ -274,10 +274,16 @@ map <leader>o :vsp ~/todo.md<cr>
 augroup ReduceNoise
     autocmd!
     " Automatically resize active split to 85 width
-    autocmd WinEnter * :call ResizeSplits()
+    " Deferred: resizing synchronously while a plugin is still building a
+    " layout (e.g. diffview's 3-way merge) crashes nvim nightly.
+    autocmd WinEnter * call timer_start(0, {-> ResizeSplits()})
 augroup END
 
 function! ResizeSplits()
+    " Leave diff/merge layouts alone.
+    if &diff || &filetype =~# '^Diffview'
+      return
+    endif
     if &columns < 100 && winwidth('$') < 70
       set winwidth=85
       wincmd =
