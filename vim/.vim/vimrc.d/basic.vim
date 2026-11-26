@@ -96,8 +96,9 @@ augroup END
 " Always show the status line
 set laststatus=2
 
-" Format the status line
-set statusline=\ %{HasPaste()}%F%m%r%h\ %w\ \ CWD:\ %r%{getcwd()}%h\ \ \ Line:\ %l\ \ Column:\ %c
+" Status line: file name first, then its dir relative to the CWD (%< makes
+" vim cut the dir, not the name, when the window is narrow), line/col right.
+set statusline=\ %{HasPaste()}%t%m%r%h%w\ \ %<%{fnamemodify(expand('%:p:h'),':~:.')}%=\ \ Line:\ %l\ \ Column:\ %c
 
 """""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
 " => Colors, line visuals and Fonts
