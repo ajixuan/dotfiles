@@ -5,14 +5,31 @@ IMAGE_NAME="skip-code"
 DOCKERFILE="Dockerfile"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="/home/skip/project"
+# shellcheck source=branch-lib.sh
+source "$SCRIPT_DIR/branch-lib.sh"
 
 usage() {
-    echo "Usage: $0 [--bind] [--kube] [--azure] [--gitconfig] [--gh] [--memory] [--postgres] [--go] [--rust] [--opencode] [--claude] [--python] [--npm] [--crossplane] [--terraform] [--rebuild] <repo1> [repo2] [repo3] ..."
+    echo "Usage: $0 [--bind] [--kube] [--azure] [--gitconfig] [--gh] [--memory] [--postgres] [--go] [--rust] [--opencode] [--claude] [--python] [--npm] [--crossplane] [--terraform] [--rebuild] <repo1>[@branch] [repo2[@branch]] ..."
     echo ""
     echo "Each argument must be a git repository. By default, a clone of the repo"
     echo "at HEAD is copied into a named docker volume and mounted at"
-    echo "$WORKDIR/<basename>. Volumes are preserved after exit; extraction"
-    echo "commands are printed on shutdown so you can copy work back to the host."
+    echo "$WORKDIR/<basename>. On exit the container's commits are fetched back"
+    echo "and its working files copied over the host checkout (the host's .git"
+    echo "config, remotes and other branches are never overwritten)."
+    echo ""
+    echo "Branches: append @branch to run on a specific branch, e.g."
+    echo "    $0 ~/repo@feature-a     # terminal 1"
+    echo "    $0 ~/repo@feature-b     # terminal 2, at the same time"
+    echo "  Each branch gets its own host checkout: the existing one if the"
+    echo "  branch is already checked out (main checkout or a worktree), else a"
+    echo "  git worktree at $SKIP_WORKTREE_ROOT/<repo>/<branch>."
+    echo "  Missing branches are created from the repo's current HEAD (or track"
+    echo "  origin/<branch> if that exists). Two sessions can't share a checkout:"
+    echo "  with --bind, starting another agent on a checkout that's in use creates"
+    echo "  a new branch <branch>-agent-N from that checkout's HEAD, in a worktree at"
+    echo "  $SKIP_WORKTREE_ROOT/<repo>/<branch>-agent-N, and runs the new agent"
+    echo "  there. Without --bind it's an error."
+    echo "  On a parent dir of repos (~/repos@feat), every sub-repo uses that branch."
     echo ""
     echo "Options:"
     echo "  --bind       Bind-mount each repo directly into the container instead"
@@ -141,14 +158,22 @@ fi
 # Validate each argument is a git repository, or expand a parent directory
 # into the git repos it contains one level down (e.g. ~/repos/codered/ ->
 # ~/repos/codered/{repo1,repo2,...}). Anything that's neither is an error.
+#
+# A trailing @branch (repo@feature-x) is split off here and applies to the
+# repo, or to every sub-repo when the path is a parent dir.
 EXPANDED_DIRS=()
-for dir in "${DIRS[@]}"; do
+EXPANDED_BRANCHES=()
+for arg in "${DIRS[@]}"; do
+    skip_parse_repo_arg "$arg"
+    dir="$SKIP_ARG_PATH"
+    branch="$SKIP_ARG_BRANCH"
     if [[ ! -d "$dir" ]]; then
         echo "Error: '$dir' is not a directory" >&2
         exit 1
     fi
     if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         EXPANDED_DIRS+=("$dir")
+        EXPANDED_BRANCHES+=("$branch")
         continue
     fi
     children=()
@@ -166,9 +191,67 @@ for dir in "${DIRS[@]}"; do
     for c in "${children[@]}"; do
         echo "  $c"
     done
-    EXPANDED_DIRS+=("${children[@]}")
+    for c in "${children[@]}"; do
+        EXPANDED_DIRS+=("$c")
+        EXPANDED_BRANCHES+=("$branch")
+    done
 done
-DIRS=("${EXPANDED_DIRS[@]}")
+
+# Resolve each repo@branch to the host checkout that has that branch
+# (creating a worktree if needed), so every session works in its own tree.
+DIRS=()
+SESSION_BRANCHES=()
+for i in "${!EXPANDED_DIRS[@]}"; do
+    dir="${EXPANDED_DIRS[$i]}"
+    branch="${EXPANDED_BRANCHES[$i]}"
+    if [[ -n "$branch" ]]; then
+        checkout="$(skip_prepare_branch "$dir" "$branch")" || exit 1
+        echo "  $(skip_repo_name "$checkout")@$branch -> $checkout"
+        DIRS+=("$checkout")
+        SESSION_BRANCHES+=("$branch")
+    else
+        DIRS+=("$dir")
+    fi
+done
+
+# Checkouts already used by running skip containers (label set at docker run).
+declare -A BUSY_BY=()
+while IFS=$'\t' read -r running_name running_label; do
+    [[ -z "$running_name" ]] && continue
+    IFS=: read -r -a running_checkouts <<< "$running_label"
+    for c in "${running_checkouts[@]}"; do
+        [[ -n "$c" ]] && BUSY_BY["$c"]="$running_name"
+    done
+done < <(docker ps --filter label=skip.checkouts --format '{{.Names}}\t{{.Label "skip.checkouts"}}' 2>/dev/null || true)
+
+# A checkout can only have one session. If it's taken:
+#   --bind  -> give this agent its own worktree: new branch <branch>-agent-N
+#              at $SKIP_WORKTREE_ROOT/<repo>/<branch>-agent-N; it's
+#              still mounted as $WORKDIR/<repo> so memory etc. are shared
+#   default -> refuse (two sessions copying back into one tree clobber
+#              each other; use a different @branch)
+# MOUNT_NAMES maps a checkout to the name it gets under $WORKDIR.
+declare -A MOUNT_NAMES=()
+SESSION_CHECKOUTS=()
+for i in "${!DIRS[@]}"; do
+    c="$(cd "${DIRS[$i]}" && git rev-parse --show-toplevel)"
+    MOUNT_NAMES["$c"]="$(skip_repo_name "$c")"
+    if [[ -n "${BUSY_BY[$c]:-}" ]]; then
+        if [[ "$BIND_MOUNT" != true ]]; then
+            echo "Error: $c is already in use by running container ${BUSY_BY[$c]}." >&2
+            echo "       Use a different @branch, --bind (auto worktree), or stop that session first." >&2
+            exit 1
+        fi
+        echo "  $c is in use by ${BUSY_BY[$c]}; creating a worktree for this agent..."
+        new_wt="$(skip_new_agent_worktree "$c")" || exit 1
+        echo "  $new_wt (branch $(git -C "$new_wt" branch --show-current), from $(git -C "$c" rev-parse --short HEAD))"
+        c="$new_wt"
+        DIRS[$i]="$c"
+        MOUNT_NAMES["$c"]="$(skip_repo_name "$c")"
+    fi
+    SESSION_CHECKOUTS+=("$c")
+done
+CHECKOUTS_LABEL="$(IFS=:; printf '%s' "${SESSION_CHECKOUTS[*]}")"
 
 
 # All volumes created this run. They're referenced by the exited container
@@ -225,19 +308,46 @@ fi
 # The main container is NOT run with --rm, so after it exits the user can
 # 'docker cp' project files straight out of it. Nothing is cleaned up
 # automatically; the cleanup trap prints the extraction + teardown commands.
-CONTAINER_NAME="skip-code-$(date +%s)-$RANDOM"
+# Name it after the first repo (and branch) so `docker ps` shows which
+# session is which when several run at once.
+name_hint="$(skip_safe_name "$(skip_repo_name "${SESSION_CHECKOUTS[0]}")")"
+if [[ ${#SESSION_BRANCHES[@]} -gt 0 ]]; then
+    name_hint="$name_hint-$(skip_safe_name "${SESSION_BRANCHES[0]}")"
+fi
+CONTAINER_NAME="skip-code-${name_hint}-$(date +%s)-$RANDOM"
 
+KEEP_CONTAINER=false
 cleanup() {
     echo ""
     echo "Cleaning up session..."
 
+    # Copy the container's repo out to a temp dir, then merge it into the
+    # host checkout via skip_sync_back (fetch commits + fast-forward + copy
+    # working files). Copying the clone straight over $src would replace the
+    # host's .git config/remotes/HEAD with the clone's.
     for entry in "${PROJECT_VOLUMES[@]}"; do
         IFS=$'\t' read -r vol src base <<< "$entry"
         echo "  Copying $base work back to $src"
-        docker cp "$CONTAINER_NAME:$WORKDIR/$base/." "$src" 2>/dev/null || true
+        out="$(mktemp -d)"
+        if ! docker cp "$CONTAINER_NAME:$WORKDIR/$base/." "$out" 2>/dev/null; then
+            echo "  Could not copy $base out of $CONTAINER_NAME (container kept)." >&2
+            rm -rf "$out"
+            KEEP_CONTAINER=true
+            continue
+        fi
         # Reclaim ownership from container UID
-        sudo chown -R "$(id -u):$(id -g)" "$src" 2>/dev/null || true
+        sudo chown -R "$(id -u):$(id -g)" "$out" 2>/dev/null || true
+        if skip_sync_back "$out" "$src" "$CONTAINER_NAME-$(skip_safe_name "$base")"; then
+            rm -rf "$out"
+        fi
     done
+
+    if [[ "$KEEP_CONTAINER" == true ]]; then
+        echo "  Keeping container $CONTAINER_NAME so the work can be recovered:"
+        echo "    docker cp $CONTAINER_NAME:$WORKDIR/<repo>/. <dest>"
+        echo "  Then: docker rm $CONTAINER_NAME"
+        return
+    fi
 
     echo "  Removing container $CONTAINER_NAME"
     docker rm "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -289,10 +399,19 @@ MOUNT_ARGS=()
 for dir in "${DIRS[@]}"; do
     abs_dir="$(cd "$dir" && pwd)"
     base="$(basename "$abs_dir")"
+    top="$(git -C "$abs_dir" rev-parse --show-toplevel)"
+    [[ -n "${MOUNT_NAMES[$top]:-}" ]] && base="${MOUNT_NAMES[$top]}"
 
     if [[ "$BIND_MOUNT" == true ]]; then
         PROJECT_BINDS+=("$abs_dir"$'\t'"$base")
         MOUNT_ARGS+=(-v "$abs_dir:$WORKDIR/$base")
+        # A linked worktree's .git file points at the main repo's .git by
+        # absolute host path; mount it at that same path so git works inside.
+        common_git="$(skip_worktree_common_dir "$abs_dir")"
+        if [[ -n "$common_git" ]]; then
+            MOUNT_ARGS+=(-v "$common_git:$common_git")
+            echo "  $common_git -> $common_git (worktree git dir)"
+        fi
         continue
     fi
 
@@ -830,6 +949,7 @@ fi
 
 docker run -it \
     --name "$CONTAINER_NAME" \
+    --label "skip.checkouts=$CHECKOUTS_LABEL" \
     --tmpfs /tmp:exec,nosuid,size=1g \
     --tmpfs /home/skip/.cache:exec,mode=1777 \
     --cap-drop=ALL \
