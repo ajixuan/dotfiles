@@ -134,3 +134,35 @@ x = 6
 y = 6
 
 [keyboard]
+
+[[keyboard.bindings]]
+chars = "\u001b[106;6u"
+key = "J"
+mods = "Control|Shift"
+
+[[keyboard.bindings]]
+chars = "\u001b[107;6u"
+key = "K"
+mods = "Control|Shift"
+
+# Ctrl+Alt+Shift+h/j/k/l -> CSI-u (modifier 8 = 1 + Shift 1 + Alt 2 + Ctrl 4)
+# so tmux can tell them apart from Ctrl+Alt+h/j/k/l (pane resize).
+[[keyboard.bindings]]
+chars = "\u001b[104;8u"
+key = "H"
+mods = "Control|Alt|Shift"
+
+[[keyboard.bindings]]
+chars = "\u001b[106;8u"
+key = "J"
+mods = "Control|Alt|Shift"
+
+[[keyboard.bindings]]
+chars = "\u001b[107;8u"
+key = "K"
+mods = "Control|Alt|Shift"
+
+[[keyboard.bindings]]
+chars = "\u001b[108;8u"
+key = "L"
+mods = "Control|Alt|Shift"

@@ -55,36 +55,53 @@ end
 vim.keymap.set('n', '<leader>gy', commit_url_under_cursor,
   { desc = 'Yank commit URL for hash under cursor' })
 
-local function diff_current_file(staged)
-  local file = vim.fn.expand('%:p')
-  if file == '' then
-    vim.notify('No file in current buffer', vim.log.levels.WARN)
-    return
+-- git diff args for one file. Untracked files have nothing to diff against
+-- in the index, so show them as all-added (diff against /dev/null).
+-- <file> is relative to <root>.
+local function file_diff_args(root, file, staged)
+  if staged then return { 'diff', '--staged', '--', file } end
+  vim.fn.system({ 'git', '-C', root, 'ls-files', '--error-unmatch', '--', file })
+  if vim.v.shell_error ~= 0 then
+    return { 'diff', '--no-index', '--', '/dev/null', file }
   end
-  local flag = staged and '--staged ' or ''
+  return { 'diff', '--', file }
+end
 
-  local width = math.floor(vim.o.columns * 0.9)
-  local height = math.floor(vim.o.lines * 0.9)
-  local col = math.floor((vim.o.columns - width) / 2)
-  local row = math.floor((vim.o.lines - height) / 2)
+-- Show a file's diff in the current window (replacing the file view);
+-- q switches back to the previous buffer and throws the diff away.
+-- Without <file>, uses the current buffer's file.
+local function diff_current_file(staged, root, file)
+  if not file then
+    local path = vim.fn.expand('%:p')
+    if path == '' then
+      vim.notify('No file in current buffer', vim.log.levels.WARN)
+      return
+    end
+    root = vim.trim(vim.fn.system({ 'git', '-C', vim.fn.fnamemodify(path, ':h'), 'rev-parse', '--show-toplevel' }))
+    if vim.v.shell_error ~= 0 then
+      vim.notify('Not in a git repo: ' .. path, vim.log.levels.WARN)
+      return
+    end
+    file = path
+  end
 
+  local win = vim.api.nvim_get_current_win()
+  local prev = vim.api.nvim_get_current_buf()
   local buf = vim.api.nvim_create_buf(false, true)
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = 'editor',
-    width = width, height = height, col = col, row = row,
-    border = 'rounded', style = 'minimal',
-    title = staged and ' git diff --staged ' or ' git diff ',
-    title_pos = 'center',
-  })
-  vim.api.nvim_win_set_option(win, 'winhighlight',
-    'NormalFloat:NormalFloat,FloatBorder:FloatBorder')
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.api.nvim_win_set_buf(win, buf)
 
-  vim.fn.jobstart(
-    'git -c delta.side-by-side=false diff --no-ext-diff ' .. flag .. '-- ' .. vim.fn.shellescape(file),
-    { term = true }
-  )
-  vim.keymap.set({ 'n', 't' }, 'q', '<cmd>close<cr>',
-    { buffer = buf, nowait = true, silent = true })
+  local cmd = { 'git', '-c', 'delta.side-by-side=false' }
+  local args = file_diff_args(root, file, staged)
+  table.insert(args, 2, '--no-ext-diff')
+  vim.list_extend(cmd, args)
+  vim.fn.jobstart(cmd, { term = true, cwd = root })
+  local function back()
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_buf_is_valid(prev) then
+      vim.api.nvim_win_set_buf(win, prev)
+    end
+  end
+  vim.keymap.set({ 'n', 't' }, 'q', back, { buffer = buf, nowait = true, silent = true })
   vim.cmd('startinsert')
 end
 
@@ -92,6 +109,80 @@ vim.keymap.set('n', '<leader>gd', function() diff_current_file(false) end,
   { desc = 'Show git diff of current file' })
 vim.keymap.set('n', '<leader>gD', function() diff_current_file(true) end,
   { desc = 'Show git diff --staged of current file' })
+
+-- Telescope picker of files with unstaged changes (modified, deleted,
+-- untracked). The preview shows each file's unstaged diff; <CR> opens the
+-- file and shows that diff in the window (q goes back to the file).
+local function pick_unstaged()
+  local start = vim.fn.expand('%:p:h')
+  if start == '' or vim.fn.isdirectory(start) == 0 then start = vim.fn.getcwd() end
+  local root = vim.trim(vim.fn.system({ 'git', '-C', start, 'rev-parse', '--show-toplevel' }))
+  if vim.v.shell_error ~= 0 then
+    vim.notify('Not in a git repo', vim.log.levels.WARN)
+    return
+  end
+
+  local entries = {}
+  local function add(lines, label)
+    for _, f in ipairs(lines) do
+      if f ~= '' then table.insert(entries, { file = f, label = label }) end
+    end
+  end
+  add(vim.fn.systemlist({ 'git', '-C', root, 'diff', '--name-only', '--diff-filter=d' }), 'M')
+  add(vim.fn.systemlist({ 'git', '-C', root, 'diff', '--name-only', '--diff-filter=D' }), 'D')
+  add(vim.fn.systemlist({ 'git', '-C', root, 'ls-files', '--others', '--exclude-standard' }), '?')
+  if #entries == 0 then
+    vim.notify('No unstaged changes in ' .. root)
+    return
+  end
+
+  local pickers = require('telescope.pickers')
+  local finders = require('telescope.finders')
+  local previewers = require('telescope.previewers')
+  local putils = require('telescope.previewers.utils')
+  local actions = require('telescope.actions')
+  local action_state = require('telescope.actions.state')
+  local conf = require('telescope.config').values
+
+  pickers.new({}, {
+    prompt_title = 'Unstaged changes (M modified, D deleted, ? untracked)',
+    finder = finders.new_table({
+      results = entries,
+      entry_maker = function(e)
+        return { value = e, display = e.label .. '  ' .. e.file, ordinal = e.file }
+      end,
+    }),
+    sorter = conf.generic_sorter({}),
+    previewer = previewers.new_buffer_previewer({
+      title = 'Unstaged diff',
+      define_preview = function(self, entry)
+        local cmd = vim.list_extend({ 'git', '--no-pager' }, file_diff_args(root, entry.value.file, false))
+        putils.job_maker(cmd, self.state.bufnr, {
+          value = entry.value.file,
+          bufname = self.state.bufname,
+          cwd = root,
+          callback = function(bufnr)
+            if vim.api.nvim_buf_is_valid(bufnr) then putils.highlighter(bufnr, 'diff') end
+          end,
+        })
+      end,
+    }),
+    attach_mappings = function(prompt_bufnr)
+      actions.select_default:replace(function()
+        local sel = action_state.get_selected_entry()
+        actions.close(prompt_bufnr)
+        if not sel then return end
+        local path = root .. '/' .. sel.value.file
+        -- open the file first (unless deleted) so q lands back on it
+        if vim.fn.filereadable(path) == 1 then vim.cmd('edit ' .. vim.fn.fnameescape(path)) end
+        diff_current_file(false, root, sel.value.file)
+      end)
+      return true
+    end,
+  }):find()
+end
+
+vim.keymap.set('n', '<leader>gs', pick_unstaged, { desc = 'Pick a file with unstaged changes and show its diff' })
 
 -- Full-file blame: scroll-bound side panel with one blame entry per line.
 -- Press q in the panel to close it. Inline blame comes from git-blame.nvim.

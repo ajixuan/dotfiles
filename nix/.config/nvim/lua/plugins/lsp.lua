@@ -43,11 +43,27 @@ return {
             })
           end, { buffer = bufnr, desc = "Python: auto-import symbol under cursor" })
         end,
-        settings = {
-          python = {
-            pythonPath = vim.fn.exepath("python3"),
-         }
-        }
+        -- Resolve the interpreter per project when the server starts, so pyright
+        -- sees the project's installed packages instead of system python.
+        -- Order: activated venv, <root>/.venv, <root>/venv, python3 on PATH.
+        on_init = function(client)
+          local python
+          local venv = os.getenv("VIRTUAL_ENV")
+          if venv and vim.fn.executable(venv .. "/bin/python") == 1 then
+            python = venv .. "/bin/python"
+          else
+            local root = client.root_dir or vim.fn.getcwd()
+            for _, dir in ipairs({ ".venv", "venv" }) do
+              local p = root .. "/" .. dir .. "/bin/python"
+              if vim.fn.executable(p) == 1 then python = p break end
+            end
+          end
+          python = python or vim.fn.exepath("python3")
+          client.settings.python = vim.tbl_deep_extend("force", client.settings.python or {}, {
+            pythonPath = python,
+          })
+          client:notify("workspace/didChangeConfiguration", { settings = client.settings })
+        end,
       })
       vim.lsp.enable('pyright')
 
@@ -116,7 +132,7 @@ return {
         "c", "lua", "vim", "vimdoc", "query", "markdown", "markdown_inline",
         "hcl", "terraform", "bash", "python", "helm", "yaml",
         "javascript", "typescript", "tsx",
-        "java",
+        "java", "json",
       }
       local disabled_langs = { c = true, rust = true }
       local max_filesize = 100 * 1024
@@ -127,6 +143,13 @@ return {
 
         local ok, stats = pcall(vim.uv.fs_stat, vim.api.nvim_buf_get_name(buf))
         if ok and stats and stats.size > max_filesize then return end
+
+        -- Only take over from regex syntax when we can actually highlight:
+        -- a parser without a highlights query would leave the buffer blank.
+        local aok, added = pcall(vim.treesitter.language.add, lang)
+        if not aok or not added then return end
+        local qok, query = pcall(vim.treesitter.query.get, lang, "highlights")
+        if not qok or not query then return end
 
         local started, err = pcall(vim.treesitter.start, buf, lang)
         if not started then
