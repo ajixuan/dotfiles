@@ -18,6 +18,17 @@
 [core]
 	hooksPath = .githooks
 	editor = nvim
+	pager = delta
+[interactive]
+	diffFilter = delta --color-only
+[delta]
+	navigate = true
+	side-by-side = true
+	line-numbers = true
+[merge]
+	conflictstyle = diff3
+[diff]
+	colorMoved = default
 [rebase]
 	autosquash = true
 [push]
