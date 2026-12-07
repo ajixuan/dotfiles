@@ -55,7 +55,8 @@ usage() {
     echo "  --rust       Mount Rust toolchain (~/.cargo, ~/.rustup) from the host"
     echo "  --opencode   Mount opencode CLI from the host (native binary or npm global)"
     echo "  --claude     Mount Claude Code CLI from the host (native binary or npm global)"
-    echo "  --python     Mount uv (Python package manager) from the host's PATH"
+    echo "  --python     Share the host's uv cache (~/.cache/uv). uv, uvx and pytest"
+    echo "               are always mounted from the host's PATH when present."
     echo "  --npm        Mount npm global tools (typescript, tsx, etc.) from the host's npm global install"
     echo "  --crossplane Mount the host's crossplane CLI binary (overrides the version baked into the image)"
     echo "  --terraform  Mount the host's terraform CLI binary"
@@ -736,29 +737,63 @@ if [[ -f "$HOME/.bash_aliases" ]]; then
     BASH_CONFIG_MOUNT_ARGS+=(-v "$HOME/.bash_aliases:/home/skip/.bash_alias.home:ro")
 fi
 
-# --- Python / uv (opt-in via --python) ---
-# Mount the host's uv binary (Python package manager). The container
-# already has python3 from apt; uv adds fast package management.
+# --- Python tooling: uv, uvx, pytest (auto-detected) ---
+# Mount the host's uv/uvx and pytest whenever they're on the host PATH.
+# The container already has python3 from apt. --python additionally
+# shares the host's uv cache (read-write).
 PYTHON_MOUNT_ARGS=()
-if [[ "$MOUNT_PYTHON" == true ]]; then
-    if command -v uv &>/dev/null; then
-        uv_bin="$(command -v uv)"
-        echo "  $uv_bin -> /usr/local/bin/uv (ro)"
-        PYTHON_MOUNT_ARGS+=(-v "$uv_bin:/usr/local/bin/uv:ro")
-
-        if command -v uvx &>/dev/null; then
-            uvx_bin="$(command -v uvx)"
-            echo "  $uvx_bin -> /usr/local/bin/uvx (ro)"
-            PYTHON_MOUNT_ARGS+=(-v "$uvx_bin:/usr/local/bin/uvx:ro")
-        fi
-
-        if [[ -d "$HOME/.cache/uv" ]]; then
-            echo "  $HOME/.cache/uv -> /home/skip/.cache/uv"
-            PYTHON_MOUNT_ARGS+=(-v "$HOME/.cache/uv:/home/skip/.cache/uv")
-        fi
-    else
-        echo "Warning: uv not found on host PATH. --python flag ignored." >&2
+for py_cmd in uv uvx; do
+    if command -v "$py_cmd" &>/dev/null; then
+        py_bin="$(readlink -f "$(command -v "$py_cmd")")"
+        echo "  $py_bin -> /usr/local/bin/$py_cmd (ro)"
+        PYTHON_MOUNT_ARGS+=(-v "$py_bin:/usr/local/bin/$py_cmd:ro")
     fi
+done
+if [[ "$MOUNT_PYTHON" == true ]]; then
+    if ! command -v uv &>/dev/null; then
+        echo "Warning: uv not found on host PATH. --python cache mount skipped." >&2
+    elif [[ -d "$HOME/.cache/uv" ]]; then
+        echo "  $HOME/.cache/uv -> /home/skip/.cache/uv"
+        PYTHON_MOUNT_ARGS+=(-v "$HOME/.cache/uv:/home/skip/.cache/uv")
+    fi
+fi
+
+# pytest is a script whose shebang points at a venv's python (uv tool /
+# pipx install), so mount the venv and the interpreter it was built
+# from at their host paths, then the script at /usr/local/bin/pytest.
+# Venvs built on the host's system python are skipped: their
+# bin/python links to a /usr/bin/python3.X the container doesn't have.
+resolve_pytest_mounts() {
+    local script interp venv real_interp py_root
+    script="$(readlink -f "$(command -v pytest)")"
+    interp="$(head -n1 "$script")"
+    interp="${interp#\#!}"
+    interp="${interp%% *}"
+    venv="$(dirname "$(dirname "$interp")")"
+    if [[ ! -f "$venv/pyvenv.cfg" ]]; then
+        echo "Warning: pytest at $script isn't in a venv (shebang: $interp). Not mounted; use 'uv tool install pytest' or 'pipx install pytest' on the host." >&2
+        return
+    fi
+    real_interp="$(readlink -f "$interp")"
+    if [[ "$real_interp" == "$HOME/.local/share/uv/python/"* ]]; then
+        # Mount all uv-managed pythons: venvs may link via the
+        # cpython-3.X minor-version symlink dir, not the real one.
+        py_root="$HOME/.local/share/uv/python"
+    elif [[ "$real_interp" == /usr/* ]]; then
+        echo "Warning: pytest venv $venv uses the host's system python ($real_interp). Not mounted; reinstall with 'uv tool install --python-preference only-managed pytest'." >&2
+        return
+    else
+        # e.g. pyenv: ~/.pyenv/versions/3.12.1/bin/python3.12
+        py_root="$(dirname "$(dirname "$real_interp")")"
+    fi
+    echo "  $venv -> $venv (ro)"
+    echo "  $py_root -> $py_root (ro)"
+    echo "  $script -> /usr/local/bin/pytest (ro)"
+    PYTHON_MOUNT_ARGS+=(-v "$venv:$venv:ro" -v "$py_root:$py_root:ro" \
+        -v "$script:/usr/local/bin/pytest:ro")
+}
+if command -v pytest &>/dev/null; then
+    resolve_pytest_mounts
 fi
 
 # --- npm global tools (opt-in via --npm) ---
