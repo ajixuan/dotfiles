@@ -17,7 +17,34 @@ return {
     -- order to load the plugin when the command is run for the first time
     keys = {
         { "<leader>lg", "<cmd>LazyGit<cr>", desc = "LazyGit" }
-    }
+    },
+    init = function()
+      -- Called from lazygit's edit commands (lazygit/config.yml) via
+      -- --remote-expr. Quit lazygit, then open the file once lazygit.nvim has
+      -- closed the float and returned to the previous window.
+      local pending
+      local function open_pending()
+        if not pending then return end
+        local p = pending
+        pending = nil
+        vim.cmd.edit(vim.fn.fnameescape(p.path))
+        if p.line then
+          pcall(vim.api.nvim_win_set_cursor, 0, { p.line, 0 })
+          vim.cmd("normal! zz")
+        end
+      end
+      _G.LazygitOpen = function(path, line)
+        pending = { path = path, line = line }
+        local chan = LAZYGIT_BUFFER and vim.bo[LAZYGIT_BUFFER].channel
+        if chan and chan > 0 then
+          vim.fn.chansend(chan, "q") -- read by lazygit once the edit command returns
+        else
+          vim.schedule(open_pending)
+        end
+        return ""
+      end
+      vim.g.lazygit_on_exit_callback = open_pending
+    end,
   },
   {
     "f-person/git-blame.nvim",

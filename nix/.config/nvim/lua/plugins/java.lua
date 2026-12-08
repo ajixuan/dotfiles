@@ -36,6 +36,7 @@ return {
               local map = vim.keymap.set
               local opts = { buffer = bufnr }
               map("n", "gd", function() require("telescope.builtin").lsp_definitions() end, opts)
+              map("n", "gv", function() require("telescope.builtin").lsp_definitions({ jump_type = "vsplit" }) end, opts)
               map("n", "gD", vim.lsp.buf.declaration, opts)
               map("n", "gr", function() require("telescope.builtin").lsp_references() end, opts)
               map("n", "<leader>D", vim.lsp.buf.type_definition, opts)

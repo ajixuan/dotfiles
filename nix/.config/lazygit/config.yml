@@ -4,13 +4,11 @@ git:
     pager: delta --paging=never --side-by-side --width=${COLUMNS:-100} --line-numbers
     useConfig: false
 os:
-  # Inside nvim (lazygit.nvim sets $NVIM): close lazygit ("q") and open the
-  # file in the window you came from. The preset's own commands use
-  # --remote-tab (new tab); these use --remote. Outside nvim: plain nvim.
-  # The preset still decides suspend (only when not inside nvim).
+  # Inside nvim, open files in the window lazygit was launched from (see
+  # nvim-open.sh). The preset still decides suspend (only when not inside nvim).
   editPreset: 'nvim-remote'
-  edit: '[ -z "$NVIM" ] && (nvim -- {{filename}}) || (nvim --server "$NVIM" --remote-send "q" && nvim --server "$NVIM" --remote {{filename}})'
-  editAtLine: '[ -z "$NVIM" ] && (nvim +{{line}} -- {{filename}}) || (nvim --server "$NVIM" --remote-send "q" && nvim --server "$NVIM" --remote {{filename}} && nvim --server "$NVIM" --remote-send ":{{line}}<CR>")'
-  openDirInEditor: '[ -z "$NVIM" ] && (nvim -- {{dir}}) || (nvim --server "$NVIM" --remote-send "q" && nvim --server "$NVIM" --remote {{dir}})'
+  edit: '~/.config/lazygit/nvim-open.sh {{filename}}'
+  editAtLine: '~/.config/lazygit/nvim-open.sh {{filename}} {{line}}'
+  openDirInEditor: '~/.config/lazygit/nvim-open.sh {{dir}}'
   # "o" (open): same as edit inside nvim; system opener otherwise.
-  open: '[ -z "$NVIM" ] && (xdg-open {{filename}} >/dev/null 2>&1) || (nvim --server "$NVIM" --remote-send "q" && nvim --server "$NVIM" --remote {{filename}})'
+  open: '[ -z "$NVIM" ] && (xdg-open {{filename}} >/dev/null 2>&1) || ~/.config/lazygit/nvim-open.sh {{filename}}'

@@ -8,6 +8,7 @@ return {
         local map = vim.keymap.set
         -- Buffer
         map('n', 'gd', function() require('telescope.builtin').lsp_definitions() end, {desc = '[LSP] Go to Definition'})
+        map('n', 'gv', function() require('telescope.builtin').lsp_definitions({ jump_type = 'vsplit' }) end, {desc = '[LSP] Go to Definition (vsplit)'})
         map('n', 'gD', vim.lsp.buf.declaration, {desc ='[LSP] Go to Declaration'})
         map('n', 'gr', function() require('telescope.builtin').lsp_references() end, {desc = '[LSP] References'})
         map("n", "<leader>D", vim.lsp.buf.type_definition, { desc = "Go to type definition"})
@@ -120,9 +121,6 @@ return {
     branch = "main",
     lazy = false, -- main branch does not support lazy-loading
     build = ":TSUpdate",
-    dependencies = {
-      'OXY2DEV/markview.nvim',
-    },
 
     -- NOTE: nvim-treesitter API changed in May 2025
     -- Old API: require'nvim-treesitter.configs'.setup with ensure_installed/auto_install/highlight
